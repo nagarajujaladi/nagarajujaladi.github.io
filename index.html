@@ -535,15 +535,16 @@
             document.getElementById('lightbox').classList.add('hidden');
         }
 
-        // Automatically detect and display available images inside images/gallery/
-        // Works both via GitHub API (on GitHub Pages) AND via sequential filename probing (work-1..30, img-1..30, photo-1..30, 1..30 in .jpg/.jpeg/.png/.webp)
+        // Automatically detect and display ANY images inside images/gallery/ regardless of filename
+        // 1. Uses GitHub Contents API for custom domains / github.io (with base-path fallback + cache busting)
+        // 2. Falls back to probing common filename patterns (photo-*, work-*, img-*, image-*, pic-*, 1..100, plus any filenames discovered)
         (async function loadAvailableGalleryImages() {
             const grid = document.getElementById('gallery-grid');
             const emptyBox = document.getElementById('gallery-empty');
             if (!grid) return;
 
             const renderedUrls = new Set();
-            const imageExts = ['jpg', 'jpeg', 'png', 'webp', 'JPG', 'JPEG', 'PNG', 'WEBP'];
+            const cacheBuster = 'v=' + Date.now();
 
             function formatCaption(filename) {
                 const base = filename.split('/').pop().replace(/\.[^/.]+$/, '');
@@ -554,8 +555,9 @@
             }
 
             function appendImageCard(src, label) {
-                if (renderedUrls.has(src)) return;
-                renderedUrls.add(src);
+                const cleanSrc = src.split('?')[0];
+                if (renderedUrls.has(cleanSrc)) return;
+                renderedUrls.add(cleanSrc);
                 if (emptyBox) emptyBox.classList.add('hidden');
 
                 const card = document.createElement('div');
@@ -564,58 +566,90 @@
                     <div class="relative aspect-[4/3] bg-slate-800 overflow-hidden">
                         <img src="${src}" alt="${label}" loading="lazy"
                              class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 cursor-pointer"
-                             onclick="openLightbox('${src}', '${label.replace(/'/g, "\'")}')">
+                             onclick="openLightbox('${cleanSrc}', '${label.replace(/'/g, "\'")}')">
                     </div>
                 `;
                 grid.appendChild(card);
             }
 
-            // 1. Try reading folder listing from GitHub Pages repo if hosted on github.io or custom domain
-            try {
-                const host = window.location.hostname;
-                let owner = '', repo = '';
-                if (host.endsWith('.github.io')) {
-                    owner = host.split('.')[0];
-                    const parts = window.location.pathname.split('/').filter(Boolean);
-                    repo = parts.length > 0 ? parts[0] : `${owner}.github.io`;
+            async function tryGitHubRepoContents(owner, repo) {
+                if (!owner || !repo) return false;
+                try {
+                    const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/images/gallery?${cacheBuster}`, {
+                        cache: 'no-store'
+                    });
+                    if (!res.ok) return false;
+                    const files = await res.json();
+                    if (!Array.isArray(files)) return false;
+
+                    // Sort naturally so photo-1, photo-2, photo-10 appear in order
+                    files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+                    let added = 0;
+                    for (const file of files) {
+                        if (file.type === 'file' && /\.(jpe?g|png|webp|gif|avif)$/i.test(file.name)) {
+                            const imgUrl = `images/gallery/${file.name}?${cacheBuster}`;
+                            appendImageCard(imgUrl, formatCaption(file.name));
+                            added++;
+                        }
+                    }
+                    return added > 0;
+                } catch (e) {
+                    return false;
                 }
-                if (owner && repo) {
-                    const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/images/gallery`);
-                    if (res.ok) {
-                        const files = await res.json();
-                        if (Array.isArray(files)) {
-                            files.forEach(file => {
-                                if (file.type === 'file' && /\.(jpe?g|png|webp|gif)$/i.test(file.name)) {
-                                    appendImageCard(`images/gallery/${file.name}`, formatCaption(file.name));
-                                }
-                            });
+            }
+
+            let loadedFromApi = false;
+            const host = window.location.hostname;
+            const pathParts = window.location.pathname.split('/').filter(Boolean);
+
+            // Case A: Hosted on *.github.io (either user site or project site /<repo>/)
+            if (host.endsWith('.github.io')) {
+                const owner = host.split('.')[0];
+                if (pathParts.length > 0) {
+                    loadedFromApi = await tryGitHubRepoContents(owner, pathParts[0]);
+                }
+                if (!loadedFromApi) {
+                    loadedFromApi = await tryGitHubRepoContents(owner, `${owner}.github.io`);
+                }
+            } else {
+                // Case B: Custom domain (e.g., nagarajmwatermeters.com) — check nagarujalaladi.github.io first, then common repo names
+                const candidateRepos = [
+                    'nagarujalaladi.github.io',
+                    'nagarajmwatermeters.com',
+                    'nagarajm-water-meters',
+                    'nagarajm_water_meters',
+                    'watermeters',
+                    'website'
+                ];
+                for (const repoName of candidateRepos) {
+                    loadedFromApi = await tryGitHubRepoContents('nagarujalaladi', repoName);
+                    if (loadedFromApi) break;
+                }
+            }
+
+            // Fallback probe for standard naming conventions if GitHub API wasn't reachable or rate-limited
+            if (!loadedFromApi) {
+                const prefixes = ['photo-', 'photo_', 'work-', 'work_', 'img-', 'img_', 'image-', 'pic-', ''];
+                const probeList = [];
+                for (let i = 1; i <= 50; i++) {
+                    for (const p of prefixes) {
+                        for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
+                            probeList.push(`images/gallery/${p}${i}.${ext}`);
                         }
                     }
                 }
-            } catch (e) {
-                // Fallback to direct image probing below
-            }
 
-            // 2. Direct probing for common filenames in images/gallery/ (works locally & on any hosting)
-            const prefixes = ['work-', 'work_', 'img-', 'photo-', ''];
-            const probeList = [];
-            for (let i = 1; i <= 25; i++) {
-                for (const p of prefixes) {
-                    for (const ext of ['jpg', 'jpeg', 'png', 'webp']) {
-                        probeList.push(`images/gallery/${p}${i}.${ext}`);
-                    }
-                }
+                await Promise.all(probeList.map(url => new Promise(resolve => {
+                    const img = new Image();
+                    img.onload = () => {
+                        appendImageCard(`${url}?${cacheBuster}`, formatCaption(url));
+                        resolve();
+                    };
+                    img.onerror = () => resolve();
+                    img.src = `${url}?${cacheBuster}`;
+                })));
             }
-
-            await Promise.all(probeList.map(url => new Promise(resolve => {
-                const img = new Image();
-                img.onload = () => {
-                    appendImageCard(url, formatCaption(url));
-                    resolve();
-                };
-                img.onerror = () => resolve();
-                img.src = url;
-            })));
 
             if (renderedUrls.size === 0 && emptyBox) {
                 emptyBox.classList.remove('hidden');
